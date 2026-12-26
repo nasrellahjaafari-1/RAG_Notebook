@@ -1,0 +1,12 @@
+services:
+  rag:
+    build: .
+    ports:
+      - "8501:8501"
+    env_file:
+      - .env                 # contient OPENROUTER_API_KEY
+    environment:
+      - MODELS_DIR=/models   # dossier des modèles d'embedding locaux
+    volumes:
+      - ./models:/models     # garde les modèles téléchargés sur votre PC (pas de retéléchargement)
+    restart: unless-stopped
