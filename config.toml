@@ -1,0 +1,12 @@
+# Streamlit configuration.
+#
+# THEME: the default theme is "system" (follows the light/dark mode of your OS and browser).
+# Streamlit has no value "system" for `base`: it uses the system theme as long as `base`
+# is NOT set. So do NOT add `base = "light"` or `base = "dark"` under [theme]
+# (the user can still pick a theme in the app menu: Settings > Theme).
+#
+# THÈME : le thème par défaut est "système" (suit le mode clair/sombre de votre OS).
+# Ne définissez pas `base` sous [theme], sinon le thème serait forcé.
+
+[browser]
+gatherUsageStats = false

@@ -1,8 +1,6 @@
 """
 backend.py - la logique RAG, écrite avec LANGCHAIN (commentée pour débutants).
 
-LangChain fournit des briques toutes prêtes. Notre pipeline devient :
-
   1. LIRE       le document en texte brut                  (pypdf)
   2. DÉCOUPER   le texte en morceaux                       (RecursiveCharacterTextSplitter)
   3. EMBEDDER   morceaux -> vecteurs, puis les stocker     (Embeddings + InMemoryVectorStore)
@@ -12,9 +10,11 @@ LangChain fournit des briques toutes prêtes. Notre pipeline devient :
 Deux choix indépendants :
   - EMBEDDINGS : locaux (fastembed, gratuit) ou via l'API OpenRouter
   - CHAT       : modèle local léger (Ollama, ex. Qwen 1.5B) ou modèle OpenRouter
-OpenRouter ET Ollama parlent le format d'API OpenAI, donc la même classe ChatOpenAI sert aux deux.
+Le backend ne contient AUCUN texte d'interface : les fonctions de vérification renvoient
+une clé de message (ex. "chk_key_ok") que l'interface traduit (voir i18n.py).
 """
 
+import io
 import json
 import os
 from functools import lru_cache
@@ -37,14 +37,14 @@ OLLAMA_URL = os.getenv("OLLAMA_URL", "http://localhost:11434")
 # Dossier où les modèles d'embedding locaux sont téléchargés puis gardés.
 MODELS_DIR = os.getenv("MODELS_DIR", "./models")
 
-# Modèles d'embedding locaux prêts à l'emploi (supportés par fastembed).
+# Modèles d'embedding locaux prêts à l'emploi (supportés par fastembed). Le premier est celui par défaut.
 LOCAL_MODEL_PRESETS = [
     "sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2",  # FR / AR / EN, léger
     "BAAI/bge-small-en-v1.5",                                       # anglais, très léger
     "intfloat/multilingual-e5-large",                               # multilingue, précis mais lourd (~2 Go)
 ]
 
-# Petits modèles de chat locaux (noms Ollama). Le premier est Qwen 1.5B.
+# Petits modèles de chat locaux (noms Ollama). Le premier est Qwen 1.5B, celui par défaut.
 LOCAL_CHAT_PRESETS = ["qwen2.5:1.5b", "qwen2.5:0.5b", "llama3.2:1b", "gemma3:1b"]
 
 
@@ -64,13 +64,15 @@ class LocalEmbeddings(Embeddings):
     Il suffit d'écrire 2 méthodes pour que LangChain sache l'utiliser :
       - embed_documents : plusieurs textes -> plusieurs vecteurs (pour l'indexation)
       - embed_query     : une question     -> un vecteur
+    Le modèle n'est chargé qu'au premier usage (rouvrir un ancien chat reste donc instantané).
     """
 
     def __init__(self, model_name):
-        self.model = _load_local_model(model_name)
+        self.model_name = model_name
 
     def embed_documents(self, texts):
-        return [vector.tolist() for vector in self.model.embed(texts)]
+        model = _load_local_model(self.model_name)
+        return [vector.tolist() for vector in model.embed(texts)]
 
     def embed_query(self, text):
         return self.embed_documents([text])[0]
@@ -107,22 +109,22 @@ def get_chat_model(source, model, api_key, max_tokens=None):
 
 
 # =====================================================================
-#  VÉRIFICATIONS (retournent toujours un couple : (ok: bool, message: str))
+#  VÉRIFICATIONS : retournent toujours (ok: bool, clé_de_message: str, paramètres: dict)
 # =====================================================================
 def check_api_key(api_key):
     """Vérifie que la clé OpenRouter est valide (appel à /auth/key)."""
     if not api_key:
-        return False, "Aucune clé API saisie."
+        return False, "chk_nokey", {}
     try:
         r = httpx.get(f"{OPENROUTER_URL}/auth/key",
                       headers={"Authorization": f"Bearer {api_key}"}, timeout=15)
     except httpx.HTTPError as e:
-        return False, f"Impossible de joindre OpenRouter (réseau / pare-feu ?) : {e}"
+        return False, "chk_key_net", {"err": e}
     if r.status_code == 200:
-        return True, "Clé API valide, connexion à OpenRouter OK."
+        return True, "chk_key_ok", {}
     if r.status_code in (401, 403):
-        return False, "Clé API refusée (invalide, supprimée ou révoquée)."
-    return False, f"Réponse inattendue d'OpenRouter : HTTP {r.status_code}."
+        return False, "chk_key_denied", {}
+    return False, "chk_key_http", {"code": r.status_code}
 
 
 @lru_cache(maxsize=1)
@@ -137,14 +139,14 @@ def check_chat_model(model, api_key):
     """Vérifie que le modèle de chat OpenRouter existe puis le teste avec une mini-question."""
     try:
         if model not in _list_openrouter_models():
-            return False, f"Le modèle « {model} » n'existe pas dans la liste OpenRouter (vérifiez l'id exact)."
+            return False, "chk_chat_missing", {"model": model}
     except Exception:
         pass  # si la liste est inaccessible, on passe directement au test réel
     try:
-        get_chat_model("openrouter", model, api_key, max_tokens=5).invoke("Dis OK.")
-        return True, f"Modèle de chat « {model} » disponible."
+        get_chat_model("openrouter", model, api_key, max_tokens=5).invoke("Say OK.")
+        return True, "chk_chat_ok", {"model": model}
     except Exception as e:
-        return False, f"Le modèle de chat « {model} » ne répond pas : {e}"
+        return False, "chk_chat_fail", {"model": model, "err": e}
 
 
 def check_embedding_model(embedding_model, api_key):
@@ -155,11 +157,11 @@ def check_embedding_model(embedding_model, api_key):
             from fastembed import TextEmbedding
             supported = {m["model"] for m in TextEmbedding.list_supported_models()}
             if name not in supported:
-                return False, f"« {name} » n'est pas supporté par fastembed."
+                return False, "chk_emb_unsupported", {"name": name}
         vector = get_embeddings(embedding_model, api_key).embed_query("test")
-        return True, f"Embedding « {embedding_model} » OK (dimension {len(vector)})."
+        return True, "chk_emb_ok", {"model": embedding_model, "dim": len(vector)}
     except Exception as e:
-        return False, f"Embedding « {embedding_model} » en échec : {e}"
+        return False, "chk_emb_fail", {"model": embedding_model, "err": e}
 
 
 # =====================================================================
@@ -173,7 +175,7 @@ def list_local_chat_models():
 
 
 def is_local_model_installed(name):
-    """True si le modèle est installé. Retourne None si Ollama est injoignable."""
+    """True si le modèle est installé, False sinon. Retourne None si Ollama est injoignable."""
     try:
         installed = list_local_chat_models()
     except Exception:
@@ -198,26 +200,26 @@ def check_local_chat_model(name):
     """Vérifie : serveur Ollama joignable -> modèle installé -> modèle qui répond."""
     installed = is_local_model_installed(name)
     if installed is None:
-        return False, (f"Serveur Ollama injoignable ({OLLAMA_URL}). "
-                       "Avec Docker, vérifiez que le service « ollama » tourne.")
+        return False, "chk_local_down", {"url": OLLAMA_URL}
     if not installed:
-        return False, f"« {name} » n'est pas installé : cliquez sur « Télécharger le modèle »."
+        return False, "chk_local_missing", {"model": name}
     try:
-        get_chat_model("local", name, "", max_tokens=5).invoke("Dis OK.")
-        return True, f"Modèle local « {name} » prêt."
+        get_chat_model("local", name, "", max_tokens=5).invoke("Say OK.")
+        return True, "chk_local_ok", {"model": name}
     except Exception as e:
-        return False, f"Le modèle local « {name} » ne répond pas : {e}"
+        return False, "chk_local_fail", {"model": name, "err": e}
 
 
 # =====================================================================
 #  ÉTAPE 1 : LIRE
 # =====================================================================
 def read_file(uploaded_file):
-    """Retourne tout le texte d'un fichier .pdf, .txt ou .md."""
+    """Retourne tout le texte d'un fichier .pdf, .txt ou .md (getvalue() peut être appelé plusieurs fois)."""
+    data = uploaded_file.getvalue()
     if uploaded_file.name.lower().endswith(".pdf"):
-        reader = PdfReader(uploaded_file)
+        reader = PdfReader(io.BytesIO(data))
         return "\n".join(page.extract_text() or "" for page in reader.pages)
-    return uploaded_file.read().decode("utf-8", errors="ignore")
+    return data.decode("utf-8", errors="ignore")
 
 
 # =====================================================================
@@ -235,7 +237,7 @@ def split_into_chunks(text, chunk_size=800, overlap=100):
 
 
 # =====================================================================
-#  ÉTAPE 3 : EMBEDDER + STOCKER
+#  ÉTAPE 3 : EMBEDDER + STOCKER (+ sauvegarder sur le disque)
 # =====================================================================
 def build_vector_store(chunks, embeddings):
     """
@@ -244,8 +246,19 @@ def build_vector_store(chunks, embeddings):
     avec exactement le même modèle (impossible de se tromper).
     """
     if not chunks:
-        raise ValueError("Aucun texte trouvé dans les documents (PDF scanné ?).")
+        raise ValueError("No text found in the documents (scanned PDF?).")
     return InMemoryVectorStore.from_texts(chunks, embeddings)
+
+
+def save_vector_store(store, path):
+    """Écrit la base vectorielle dans un fichier JSON (pour la retrouver dans l'historique)."""
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    store.dump(path)
+
+
+def load_vector_store(path, embeddings):
+    """Relit une base vectorielle sauvegardée (sans refaire les embeddings)."""
+    return InMemoryVectorStore.load(path, embeddings)
 
 
 # =====================================================================
