@@ -5,6 +5,7 @@ __pycache__/
 venv/
 models/
 ollama/
+data/
 .streamlit/secrets.toml
 .vscode/
 .idea/

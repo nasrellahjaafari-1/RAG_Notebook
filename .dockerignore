@@ -1,5 +1,6 @@
 models/
 ollama/
+data/
 .env
 .git/
 __pycache__/
