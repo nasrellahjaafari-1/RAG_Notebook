@@ -1,27 +1,32 @@
 """
-backend.py - la logique RAG, en étapes simples (commentées pour débutants).
+backend.py - la logique RAG, écrite avec LANGCHAIN (commentée pour débutants).
 
-RAG = Retrieval-Augmented Generation :
-  1. LIRE       le document en texte brut
-  2. DÉCOUPER   le texte en petits morceaux (chunks)
-  3. EMBEDDER   transformer chaque morceau en vecteur (liste de nombres qui représente le SENS)
-  4. RETROUVER  garder les morceaux les plus proches de la question
-  5. GÉNÉRER    donner ces morceaux + la question au LLM pour qu'il réponde
+LangChain fournit des briques toutes prêtes. Notre pipeline devient :
+
+  1. LIRE       le document en texte brut                  (pypdf)
+  2. DÉCOUPER   le texte en morceaux                       (RecursiveCharacterTextSplitter)
+  3. EMBEDDER   morceaux -> vecteurs, puis les stocker     (Embeddings + InMemoryVectorStore)
+  4. RETROUVER  les morceaux proches de la question        (retriever)
+  5. GÉNÉRER    prompt | modèle | parseur  = une "chaîne"  (ChatPromptTemplate | ChatOpenAI | StrOutputParser)
 
 Deux choix indépendants :
   - EMBEDDINGS : locaux (fastembed, gratuit) ou via l'API OpenRouter
   - CHAT       : modèle local léger (Ollama, ex. Qwen 1.5B) ou modèle OpenRouter
-Des fonctions de VÉRIFICATION testent la clé API, les modèles et le serveur Ollama.
+OpenRouter ET Ollama parlent le format d'API OpenAI, donc la même classe ChatOpenAI sert aux deux.
 """
 
 import json
 import os
 from functools import lru_cache
 
-import httpx                      # pour appeler directement les API (vérifications, Ollama)
-import numpy as np                # calcul rapide sur des listes de nombres
-from openai import OpenAI         # OpenRouter ET Ollama utilisent le même format d'API qu'OpenAI
-from pypdf import PdfReader       # lecture des PDF
+import httpx                                              # appels directs aux API (vérifications, Ollama)
+from langchain_core.embeddings import Embeddings          # classe de base pour fabriquer un modèle d'embedding
+from langchain_core.output_parsers import StrOutputParser # transforme la réponse du modèle en simple texte
+from langchain_core.prompts import ChatPromptTemplate, MessagesPlaceholder
+from langchain_core.vectorstores import InMemoryVectorStore   # base vectorielle en mémoire (sans installation)
+from langchain_openai import ChatOpenAI, OpenAIEmbeddings
+from langchain_text_splitters import RecursiveCharacterTextSplitter
+from pypdf import PdfReader
 
 OPENROUTER_URL = "https://openrouter.ai/api/v1"
 
@@ -39,29 +44,66 @@ LOCAL_MODEL_PRESETS = [
     "intfloat/multilingual-e5-large",                               # multilingue, précis mais lourd (~2 Go)
 ]
 
-# Petits modèles de chat locaux (noms Ollama). Le premier est celui demandé : Qwen 1.5B.
-LOCAL_CHAT_PRESETS = [
-    "qwen2.5:1.5b",
-    "qwen2.5:0.5b",
-    "llama3.2:1b",
-    "gemma3:1b",
-]
+# Petits modèles de chat locaux (noms Ollama). Le premier est Qwen 1.5B.
+LOCAL_CHAT_PRESETS = ["qwen2.5:1.5b", "qwen2.5:0.5b", "llama3.2:1b", "gemma3:1b"]
 
 
-def get_client(api_key):
-    """Connexion à OpenRouter (embeddings par API et/ou chat en ligne)."""
-    return OpenAI(base_url=OPENROUTER_URL, api_key=api_key or "none")
+# =====================================================================
+#  MODÈLES LANGCHAIN : embeddings et chat
+# =====================================================================
+@lru_cache(maxsize=2)
+def _load_local_model(name):
+    """Charge un modèle d'embedding local UNE seule fois (c'est lent), puis le garde en mémoire."""
+    from fastembed import TextEmbedding
+    return TextEmbedding(model_name=name, cache_dir=MODELS_DIR)
 
 
-def get_chat_client(source, api_key):
+class LocalEmbeddings(Embeddings):
     """
-    Retourne le client à utiliser pour le CHAT :
-      - source == "local"  -> serveur Ollama sur votre machine (la clé est ignorée mais obligatoire pour la lib)
-      - sinon              -> OpenRouter
+    Notre propre modèle d'embedding LangChain, branché sur fastembed (tourne sur votre machine).
+    Il suffit d'écrire 2 méthodes pour que LangChain sache l'utiliser :
+      - embed_documents : plusieurs textes -> plusieurs vecteurs (pour l'indexation)
+      - embed_query     : une question     -> un vecteur
+    """
+
+    def __init__(self, model_name):
+        self.model = _load_local_model(model_name)
+
+    def embed_documents(self, texts):
+        return [vector.tolist() for vector in self.model.embed(texts)]
+
+    def embed_query(self, text):
+        return self.embed_documents([text])[0]
+
+
+def get_embeddings(embedding_model, api_key):
+    """
+    Retourne un objet "embeddings" LangChain. Deux sources possibles :
+      - "local:NOM_DU_MODELE" -> calcul sur VOTRE machine (gratuit, sans API)
+      - sinon                 -> API d'embeddings d'OpenRouter
+    """
+    if embedding_model.startswith("local:"):
+        return LocalEmbeddings(embedding_model.replace("local:", "", 1))
+    return OpenAIEmbeddings(
+        model=embedding_model,
+        base_url=OPENROUTER_URL,
+        api_key=api_key or "none",
+        check_embedding_ctx_length=False,   # OpenRouter attend du texte brut (pas de découpage en tokens OpenAI)
+        chunk_size=64,                      # on envoie les textes par lots de 64
+    )
+
+
+def get_chat_model(source, model, api_key, max_tokens=None):
+    """
+    Retourne le modèle de CHAT LangChain :
+      - source == "local" -> serveur Ollama sur votre machine (la clé est ignorée mais obligatoire pour la lib)
+      - sinon             -> OpenRouter
     """
     if source == "local":
-        return OpenAI(base_url=f"{OLLAMA_URL}/v1", api_key="ollama")
-    return get_client(api_key)
+        return ChatOpenAI(model=model, base_url=f"{OLLAMA_URL}/v1", api_key="ollama",
+                          max_tokens=max_tokens)
+    return ChatOpenAI(model=model, base_url=OPENROUTER_URL, api_key=api_key or "none",
+                      max_tokens=max_tokens)
 
 
 # =====================================================================
@@ -91,7 +133,7 @@ def _list_openrouter_models():
     return {m["id"] for m in r.json()["data"]}
 
 
-def check_chat_model(client, model):
+def check_chat_model(model, api_key):
     """Vérifie que le modèle de chat OpenRouter existe puis le teste avec une mini-question."""
     try:
         if model not in _list_openrouter_models():
@@ -99,14 +141,13 @@ def check_chat_model(client, model):
     except Exception:
         pass  # si la liste est inaccessible, on passe directement au test réel
     try:
-        client.chat.completions.create(
-            model=model, messages=[{"role": "user", "content": "Dis OK."}], max_tokens=5)
+        get_chat_model("openrouter", model, api_key, max_tokens=5).invoke("Dis OK.")
         return True, f"Modèle de chat « {model} » disponible."
     except Exception as e:
         return False, f"Le modèle de chat « {model} » ne répond pas : {e}"
 
 
-def check_embedding_model(client, embedding_model):
+def check_embedding_model(embedding_model, api_key):
     """Teste le modèle d'embedding (local ou API) en vectorisant un mot."""
     try:
         if embedding_model.startswith("local:"):
@@ -115,8 +156,8 @@ def check_embedding_model(client, embedding_model):
             supported = {m["model"] for m in TextEmbedding.list_supported_models()}
             if name not in supported:
                 return False, f"« {name} » n'est pas supporté par fastembed."
-        vec = embed(client, ["test"], embedding_model)
-        return True, f"Embedding « {embedding_model} » OK (dimension {vec.shape[1]})."
+        vector = get_embeddings(embedding_model, api_key).embed_query("test")
+        return True, f"Embedding « {embedding_model} » OK (dimension {len(vector)})."
     except Exception as e:
         return False, f"Embedding « {embedding_model} » en échec : {e}"
 
@@ -162,8 +203,7 @@ def check_local_chat_model(name):
     if not installed:
         return False, f"« {name} » n'est pas installé : cliquez sur « Télécharger le modèle »."
     try:
-        get_chat_client("local", "").chat.completions.create(
-            model=name, messages=[{"role": "user", "content": "Dis OK."}], max_tokens=5)
+        get_chat_model("local", name, "", max_tokens=5).invoke("Dis OK.")
         return True, f"Modèle local « {name} » prêt."
     except Exception as e:
         return False, f"Le modèle local « {name} » ne répond pas : {e}"
@@ -185,84 +225,59 @@ def read_file(uploaded_file):
 # =====================================================================
 def split_into_chunks(text, chunk_size=800, overlap=100):
     """
-    Coupe le texte en morceaux de `chunk_size` caractères.
-    `overlap` = caractères partagés entre deux morceaux voisins, pour qu'une
-    phrase coupée au milieu apparaisse entière dans l'un des deux.
+    Coupe le texte en morceaux d'environ `chunk_size` caractères.
+    Le "Recursive" splitter essaie de couper aux paragraphes, puis aux phrases, puis aux mots :
+    les morceaux sont donc plus propres qu'une coupe à longueur fixe.
+    `overlap` = caractères partagés entre deux morceaux voisins.
     """
-    chunks = []
-    start = 0
-    while start < len(text):
-        piece = text[start:start + chunk_size].strip()
-        if piece:
-            chunks.append(piece)
-        start += chunk_size - overlap
-    return chunks
+    splitter = RecursiveCharacterTextSplitter(chunk_size=chunk_size, chunk_overlap=overlap)
+    return splitter.split_text(text)
 
 
 # =====================================================================
-#  ÉTAPE 3 : EMBEDDER (local ou via OpenRouter)
+#  ÉTAPE 3 : EMBEDDER + STOCKER
 # =====================================================================
-@lru_cache(maxsize=2)
-def _load_local_model(name):
-    """Charge un modèle d'embedding local UNE seule fois (c'est lent), puis le garde en mémoire."""
-    from fastembed import TextEmbedding
-    return TextEmbedding(model_name=name, cache_dir=MODELS_DIR)
-
-
-def embed(client, texts, embedding_model):
+def build_vector_store(chunks, embeddings):
     """
-    Transforme chaque texte en vecteur. Deux sources possibles :
-      - "local:NOM_DU_MODELE" -> calcul sur VOTRE machine (gratuit, sans API)
-      - sinon                 -> API d'embeddings d'OpenRouter
+    Transforme chaque morceau en vecteur ET le range dans une base vectorielle.
+    La base garde le modèle d'embedding : plus tard, la question sera vectorisée
+    avec exactement le même modèle (impossible de se tromper).
     """
-    if embedding_model.startswith("local:"):
-        model = _load_local_model(embedding_model.replace("local:", "", 1))
-        return np.array(list(model.embed(texts)))
-
-    vectors = []
-    for i in range(0, len(texts), 64):          # lots de 64 pour rester sous les limites de l'API
-        batch = texts[i:i + 64]
-        response = client.embeddings.create(model=embedding_model, input=batch)
-        vectors.extend(item.embedding for item in response.data)
-    return np.array(vectors)
+    if not chunks:
+        raise ValueError("Aucun texte trouvé dans les documents (PDF scanné ?).")
+    return InMemoryVectorStore.from_texts(chunks, embeddings)
 
 
 # =====================================================================
 #  ÉTAPE 4 : RETROUVER
 # =====================================================================
-def retrieve(client, question, chunks, chunk_vectors, embedding_model, top_k=4):
-    """Retourne les `top_k` morceaux dont le sens est le plus proche de la question."""
-    q_vec = embed(client, [question], embedding_model)[0]
-
-    # Similarité cosinus = (a . b) / (|a| * |b|)  -> 1 = même sens
-    scores = chunk_vectors @ q_vec / (
-        np.linalg.norm(chunk_vectors, axis=1) * np.linalg.norm(q_vec)
-    )
-    best = np.argsort(scores)[::-1][:top_k]      # indices des meilleurs scores
-    return [chunks[i] for i in best]
+def retrieve(store, question, top_k=4):
+    """Retourne les `top_k` morceaux dont le sens est le plus proche de la question (similarité cosinus)."""
+    retriever = store.as_retriever(search_kwargs={"k": top_k})
+    return [doc.page_content for doc in retriever.invoke(question)]
 
 
 # =====================================================================
-#  ÉTAPE 5 : GÉNÉRER
+#  ÉTAPE 5 : GÉNÉRER (une "chaîne" LangChain)
 # =====================================================================
-def generate_answer(chat_client, model, question, context_chunks, history):
+def generate_answer(llm, question, context_chunks, history):
     """
-    Construit le prompt = consignes + morceaux retrouvés + question,
-    puis renvoie la réponse du LLM mot par mot (yield = envoyer un morceau à la fois).
-    `chat_client` peut être OpenRouter OU Ollama : le code est identique.
+    Construit la chaîne :  prompt  |  modèle  |  parseur
+    Le symbole | envoie la sortie d'une brique vers la suivante.
+    `.stream()` renvoie ensuite la réponse morceau par morceau (yield from).
+    `llm` peut être OpenRouter OU Ollama : le code est identique.
     """
-    context = "\n\n---\n\n".join(context_chunks)
-    system_prompt = (
-        "You are a helpful assistant. Answer ONLY using the context below. "
-        "If the answer is not in the context, say you don't know. "
-        "Reply in the same language as the question.\n\n"
-        f"CONTEXT:\n{context}"
-    )
-    messages = [{"role": "system", "content": system_prompt}]
-    messages += history                                    # anciens messages du chat
-    messages.append({"role": "user", "content": question})
-
-    stream = chat_client.chat.completions.create(model=model, messages=messages, stream=True)
-    for part in stream:
-        if part.choices and part.choices[0].delta.content:
-            yield part.choices[0].delta.content
+    prompt = ChatPromptTemplate.from_messages([
+        ("system",
+         "You are a helpful assistant. Answer ONLY using the context below. "
+         "If the answer is not in the context, say you don't know. "
+         "Reply in the same language as the question.\n\nCONTEXT:\n{context}"),
+        MessagesPlaceholder("history"),        # ici viennent s'insérer les anciens messages du chat
+        ("human", "{question}"),
+    ])
+    chain = prompt | llm | StrOutputParser()
+    yield from chain.stream({
+        "context": "\n\n---\n\n".join(context_chunks),
+        "history": history,
+        "question": question,
+    })

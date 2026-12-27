@@ -75,7 +75,6 @@ with st.sidebar:
 
     # --- 3) Bouton de vérification des connexions ---
     if st.button("🔌 Tester les connexions"):
-        embed_client = backend.get_client(api_key)
         results = []
         with st.spinner("Vérification en cours..."):
             key_ok = True
@@ -85,9 +84,9 @@ with st.sidebar:
             if use_local_chat:
                 results.append(backend.check_local_chat_model(model))
             elif key_ok:
-                results.append(backend.check_chat_model(embed_client, model))
+                results.append(backend.check_chat_model(model, api_key))
             if key_ok or embedding_model.startswith("local:"):
-                results.append(backend.check_embedding_model(embed_client, embedding_model))
+                results.append(backend.check_embedding_model(embedding_model, api_key))
         for ok, message in results:
             (st.success if ok else st.error)(message)
 
@@ -96,13 +95,11 @@ with st.sidebar:
     if st.button("Construire la base de connaissances") and files:
         try:
             with st.spinner("Lecture et vectorisation des documents..."):
-                client = backend.get_client(api_key)
-                text = "\n".join(backend.read_file(f) for f in files)            # étape 1
-                chunks = backend.split_into_chunks(text, chunk_size)             # étape 2
-                vectors = backend.embed(client, chunks, embedding_model)         # étape 3
-                st.session_state.chunks = chunks
-                st.session_state.vectors = vectors
-                st.session_state.embedding_model = embedding_model
+                text = "\n".join(backend.read_file(f) for f in files)           # étape 1
+                chunks = backend.split_into_chunks(text, chunk_size)            # étape 2
+                embeddings = backend.get_embeddings(embedding_model, api_key)
+                # étape 3 : vecteurs + base vectorielle (gardée en mémoire pour le chat)
+                st.session_state.store = backend.build_vector_store(chunks, embeddings)
             st.success(f"Terminé ! {len(chunks)} morceaux indexés.")
         except Exception as e:
             st.error(f"Échec de l'indexation : {e}")
@@ -119,23 +116,19 @@ question = st.chat_input("Posez une question sur vos documents...")
 if question:
     if needs_key and not api_key:
         st.error("Entrez votre clé API OpenRouter, ou choisissez le chat ET les embeddings en local.")
-    elif "chunks" not in st.session_state:
+    elif "store" not in st.session_state:
         st.error("Ajoutez des documents puis cliquez sur « Construire la base de connaissances ».")
     else:
         with st.chat_message("user"):
             st.markdown(question)
         try:
-            embed_client = backend.get_client(api_key)
-            chat_client = backend.get_chat_client("local" if use_local_chat else "openrouter", api_key)
-            # Étape 4 : retrouver les morceaux (MÊME modèle d'embedding que pour l'indexation !)
-            context = backend.retrieve(embed_client, question, st.session_state.chunks,
-                                       st.session_state.vectors,
-                                       st.session_state.embedding_model, top_k)
-            # Étape 5 : le LLM (local ou OpenRouter) répond, en streaming
+            # Étape 4 : retrouver les morceaux (la base utilise le MÊME modèle d'embedding qu'à l'indexation)
+            context = backend.retrieve(st.session_state.store, question, top_k)
+            # Étape 5 : la chaîne LangChain (local ou OpenRouter) répond, en streaming
+            llm = backend.get_chat_model("local" if use_local_chat else "openrouter", model, api_key)
             with st.chat_message("assistant"):
                 answer = st.write_stream(
-                    backend.generate_answer(chat_client, model, question, context,
-                                            st.session_state.messages))
+                    backend.generate_answer(llm, question, context, st.session_state.messages))
                 with st.expander("Sources utilisées"):
                     for c in context:
                         st.write(c)

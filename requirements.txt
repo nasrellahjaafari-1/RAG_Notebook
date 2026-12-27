@@ -1,6 +1,7 @@
 streamlit
-openai
 httpx
-numpy
 pypdf
 fastembed
+langchain-core
+langchain-openai
+langchain-text-splitters
