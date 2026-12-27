@@ -4,9 +4,20 @@ services:
     ports:
       - "8501:8501"
     env_file:
-      - .env                 # contient OPENROUTER_API_KEY
+      - .env                      # contient OPENROUTER_API_KEY
     environment:
-      - MODELS_DIR=/models   # dossier des modèles d'embedding locaux
+      - MODELS_DIR=/models        # dossier des modèles d'embedding locaux
+      - OLLAMA_URL=http://ollama:11434   # adresse du service Ollama ci-dessous
     volumes:
-      - ./models:/models     # garde les modèles téléchargés sur votre PC (pas de retéléchargement)
+      - ./models:/models          # garde les embeddings téléchargés sur votre PC
+    depends_on:
+      - ollama
+    restart: unless-stopped
+
+  ollama:                         # moteur qui fait tourner le petit modèle de chat (Qwen 1.5B...)
+    image: ollama/ollama
+    ports:
+      - "11434:11434"
+    volumes:
+      - ./ollama:/root/.ollama    # garde les modèles de chat téléchargés
     restart: unless-stopped

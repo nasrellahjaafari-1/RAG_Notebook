@@ -17,12 +17,48 @@ with st.sidebar:
     st.header("⚙️ Réglages")
     api_key = st.text_input("Clé API OpenRouter", type="password",
                             value=os.getenv("OPENROUTER_API_KEY", ""))
-    model = st.text_input("Modèle de chat", value="nvidia/nemotron-3.5-super-vl:free")
 
-    # --- Choix de la source des embeddings : API ou modèle local ---
-    source = st.radio("Embeddings", ["Local (gratuit)", "OpenRouter (API)"])
+    # --- 1) Modèle de CHAT : OpenRouter (en ligne) ou local (Ollama) ---
+    st.subheader("💬 Modèle de chat")
+    chat_source = st.radio("Source du chat", ["OpenRouter (API)", "Local (Ollama)"])
+    use_local_chat = chat_source.startswith("Local")
+    if use_local_chat:
+        model = st.selectbox("Modèle local", backend.LOCAL_CHAT_PRESETS + ["Autre..."])
+        if model == "Autre...":
+            model = st.text_input("Nom Ollama (ex. qwen2.5:3b)", value="qwen2.5:3b")
+
+        # Affiche si le modèle est déjà installé dans Ollama
+        installed = backend.is_local_model_installed(model)
+        if installed is None:
+            st.warning("Serveur Ollama injoignable.")
+        elif installed:
+            st.success("Modèle installé ✅")
+        else:
+            st.info("Modèle non installé ⬇️")
+
+        # Bouton de téléchargement avec barre de progression
+        if st.button("⬇️ Télécharger le modèle"):
+            bar = st.progress(0.0, text="Démarrage...")
+            try:
+                for p in backend.pull_local_model(model):
+                    if p.get("error"):
+                        raise RuntimeError(p["error"])
+                    total = p.get("total") or 0
+                    done = p.get("completed") or 0
+                    bar.progress(min(done / total, 1.0) if total else 0.0,
+                                 text=p.get("status", ""))
+                st.success("Modèle prêt ! Vous pouvez poser vos questions.")
+            except Exception as e:
+                st.error(f"Téléchargement impossible : {e}")
+    else:
+        model = st.text_input("Modèle OpenRouter", value="nvidia/nemotron-3.5-super-vl:free")
+
+    # --- 2) Embeddings : modèle local (fastembed) ou API ---
+    st.subheader("🧭 Embeddings")
+    source = st.radio("Source des embeddings", ["Local (gratuit)", "OpenRouter (API)"])
     if source.startswith("Local"):
-        choice = st.selectbox("Modèle local", backend.LOCAL_MODEL_PRESETS + ["Autre..."])
+        choice = st.selectbox("Modèle d'embedding local",
+                              backend.LOCAL_MODEL_PRESETS + ["Autre..."])
         if choice == "Autre...":
             choice = st.text_input("Nom Hugging Face (supporté par fastembed)",
                                    value="BAAI/bge-base-en-v1.5")
@@ -34,18 +70,28 @@ with st.sidebar:
     top_k = st.slider("Morceaux à retrouver", 1, 10, 4)
     chunk_size = st.slider("Taille des morceaux (caractères)", 200, 2000, 800, step=100)
 
-    # --- Bouton de vérification des connexions ---
+    # La clé OpenRouter n'est nécessaire que si on utilise OpenRouter quelque part
+    needs_key = (not use_local_chat) or (not embedding_model.startswith("local:"))
+
+    # --- 3) Bouton de vérification des connexions ---
     if st.button("🔌 Tester les connexions"):
-        client = backend.get_client(api_key)
+        embed_client = backend.get_client(api_key)
+        results = []
         with st.spinner("Vérification en cours..."):
-            checks = [backend.check_api_key(api_key)]
-            if checks[0][0]:                          # on teste les modèles seulement si la clé est bonne
-                checks.append(backend.check_chat_model(client, model))
-                checks.append(backend.check_embedding_model(client, embedding_model))
-        for ok, message in checks:
+            key_ok = True
+            if needs_key:
+                key_ok, msg = backend.check_api_key(api_key)
+                results.append((key_ok, msg))
+            if use_local_chat:
+                results.append(backend.check_local_chat_model(model))
+            elif key_ok:
+                results.append(backend.check_chat_model(embed_client, model))
+            if key_ok or embedding_model.startswith("local:"):
+                results.append(backend.check_embedding_model(embed_client, embedding_model))
+        for ok, message in results:
             (st.success if ok else st.error)(message)
 
-    # --- Documents ---
+    # --- 4) Documents ---
     files = st.file_uploader("Documents", type=["pdf", "txt", "md"], accept_multiple_files=True)
     if st.button("Construire la base de connaissances") and files:
         try:
@@ -71,23 +117,24 @@ for msg in st.session_state.messages:                 # afficher les anciens mes
 
 question = st.chat_input("Posez une question sur vos documents...")
 if question:
-    if not api_key:
-        st.error("Entrez votre clé API OpenRouter dans la barre latérale.")
+    if needs_key and not api_key:
+        st.error("Entrez votre clé API OpenRouter, ou choisissez le chat ET les embeddings en local.")
     elif "chunks" not in st.session_state:
         st.error("Ajoutez des documents puis cliquez sur « Construire la base de connaissances ».")
     else:
         with st.chat_message("user"):
             st.markdown(question)
         try:
-            client = backend.get_client(api_key)
+            embed_client = backend.get_client(api_key)
+            chat_client = backend.get_chat_client("local" if use_local_chat else "openrouter", api_key)
             # Étape 4 : retrouver les morceaux (MÊME modèle d'embedding que pour l'indexation !)
-            context = backend.retrieve(client, question, st.session_state.chunks,
+            context = backend.retrieve(embed_client, question, st.session_state.chunks,
                                        st.session_state.vectors,
                                        st.session_state.embedding_model, top_k)
-            # Étape 5 : le LLM répond, en streaming
+            # Étape 5 : le LLM (local ou OpenRouter) répond, en streaming
             with st.chat_message("assistant"):
                 answer = st.write_stream(
-                    backend.generate_answer(client, model, question, context,
+                    backend.generate_answer(chat_client, model, question, context,
                                             st.session_state.messages))
                 with st.expander("Sources utilisées"):
                     for c in context:

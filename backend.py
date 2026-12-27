@@ -8,36 +8,60 @@ RAG = Retrieval-Augmented Generation :
   4. RETROUVER  garder les morceaux les plus proches de la question
   5. GÉNÉRER    donner ces morceaux + la question au LLM pour qu'il réponde
 
-Nouveautés de cette version :
-  - embeddings LOCAUX (gratuits, sur votre machine) avec la bibliothèque fastembed
-  - fonctions de VÉRIFICATION : clé API, modèle de chat, modèle d'embedding
+Deux choix indépendants :
+  - EMBEDDINGS : locaux (fastembed, gratuit) ou via l'API OpenRouter
+  - CHAT       : modèle local léger (Ollama, ex. Qwen 1.5B) ou modèle OpenRouter
+Des fonctions de VÉRIFICATION testent la clé API, les modèles et le serveur Ollama.
 """
 
+import json
 import os
 from functools import lru_cache
 
-import httpx                      # pour appeler directement l'API OpenRouter (vérifications)
+import httpx                      # pour appeler directement les API (vérifications, Ollama)
 import numpy as np                # calcul rapide sur des listes de nombres
-from openai import OpenAI         # OpenRouter utilise le même format d'API qu'OpenAI
+from openai import OpenAI         # OpenRouter ET Ollama utilisent le même format d'API qu'OpenAI
 from pypdf import PdfReader       # lecture des PDF
 
 OPENROUTER_URL = "https://openrouter.ai/api/v1"
 
-# Dossier où les modèles locaux sont téléchargés puis gardés (évite de les retélécharger).
-# Dans Docker, ce dossier est relié à ./models sur votre PC (voir docker-compose.yml).
+# Adresse du serveur Ollama (le moteur qui fait tourner le petit modèle de chat local).
+# Dans Docker : http://ollama:11434 (réglé dans docker-compose.yml). Sans Docker : localhost.
+OLLAMA_URL = os.getenv("OLLAMA_URL", "http://localhost:11434")
+
+# Dossier où les modèles d'embedding locaux sont téléchargés puis gardés.
 MODELS_DIR = os.getenv("MODELS_DIR", "./models")
 
-# Quelques modèles locaux prêts à l'emploi (tous supportés par fastembed).
+# Modèles d'embedding locaux prêts à l'emploi (supportés par fastembed).
 LOCAL_MODEL_PRESETS = [
     "sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2",  # FR / AR / EN, léger
     "BAAI/bge-small-en-v1.5",                                       # anglais, très léger
     "intfloat/multilingual-e5-large",                               # multilingue, précis mais lourd (~2 Go)
 ]
 
+# Petits modèles de chat locaux (noms Ollama). Le premier est celui demandé : Qwen 1.5B.
+LOCAL_CHAT_PRESETS = [
+    "qwen2.5:1.5b",
+    "qwen2.5:0.5b",
+    "llama3.2:1b",
+    "gemma3:1b",
+]
+
 
 def get_client(api_key):
-    """Crée la connexion à OpenRouter (utilisée pour les embeddings API ET le chat)."""
-    return OpenAI(base_url=OPENROUTER_URL, api_key=api_key)
+    """Connexion à OpenRouter (embeddings par API et/ou chat en ligne)."""
+    return OpenAI(base_url=OPENROUTER_URL, api_key=api_key or "none")
+
+
+def get_chat_client(source, api_key):
+    """
+    Retourne le client à utiliser pour le CHAT :
+      - source == "local"  -> serveur Ollama sur votre machine (la clé est ignorée mais obligatoire pour la lib)
+      - sinon              -> OpenRouter
+    """
+    if source == "local":
+        return OpenAI(base_url=f"{OLLAMA_URL}/v1", api_key="ollama")
+    return get_client(api_key)
 
 
 # =====================================================================
@@ -68,7 +92,7 @@ def _list_openrouter_models():
 
 
 def check_chat_model(client, model):
-    """Vérifie que le modèle de chat existe puis le teste avec une toute petite question."""
+    """Vérifie que le modèle de chat OpenRouter existe puis le teste avec une mini-question."""
     try:
         if model not in _list_openrouter_models():
             return False, f"Le modèle « {model} » n'existe pas dans la liste OpenRouter (vérifiez l'id exact)."
@@ -95,6 +119,54 @@ def check_embedding_model(client, embedding_model):
         return True, f"Embedding « {embedding_model} » OK (dimension {vec.shape[1]})."
     except Exception as e:
         return False, f"Embedding « {embedding_model} » en échec : {e}"
+
+
+# =====================================================================
+#  MODÈLE DE CHAT LOCAL (Ollama)
+# =====================================================================
+def list_local_chat_models():
+    """Liste les modèles déjà installés dans Ollama (ex. ['qwen2.5:1.5b'])."""
+    r = httpx.get(f"{OLLAMA_URL}/api/tags", timeout=5)
+    r.raise_for_status()
+    return [m["name"] for m in r.json().get("models", [])]
+
+
+def is_local_model_installed(name):
+    """True si le modèle est installé. Retourne None si Ollama est injoignable."""
+    try:
+        installed = list_local_chat_models()
+    except Exception:
+        return None
+    return name in installed or f"{name}:latest" in installed
+
+
+def pull_local_model(name):
+    """
+    Télécharge un modèle dans Ollama. C'est un GÉNÉRATEUR : à chaque `yield`,
+    on renvoie l'avancement (status, completed, total) pour afficher une barre de progression.
+    """
+    with httpx.stream("POST", f"{OLLAMA_URL}/api/pull", json={"model": name}, timeout=None) as r:
+        if r.status_code != 200:
+            raise RuntimeError(r.read().decode())
+        for line in r.iter_lines():
+            if line:
+                yield json.loads(line)
+
+
+def check_local_chat_model(name):
+    """Vérifie : serveur Ollama joignable -> modèle installé -> modèle qui répond."""
+    installed = is_local_model_installed(name)
+    if installed is None:
+        return False, (f"Serveur Ollama injoignable ({OLLAMA_URL}). "
+                       "Avec Docker, vérifiez que le service « ollama » tourne.")
+    if not installed:
+        return False, f"« {name} » n'est pas installé : cliquez sur « Télécharger le modèle »."
+    try:
+        get_chat_client("local", "").chat.completions.create(
+            model=name, messages=[{"role": "user", "content": "Dis OK."}], max_tokens=5)
+        return True, f"Modèle local « {name} » prêt."
+    except Exception as e:
+        return False, f"Le modèle local « {name} » ne répond pas : {e}"
 
 
 # =====================================================================
@@ -132,7 +204,7 @@ def split_into_chunks(text, chunk_size=800, overlap=100):
 # =====================================================================
 @lru_cache(maxsize=2)
 def _load_local_model(name):
-    """Charge un modèle local UNE seule fois (le chargement est lent), puis le garde en mémoire."""
+    """Charge un modèle d'embedding local UNE seule fois (c'est lent), puis le garde en mémoire."""
     from fastembed import TextEmbedding
     return TextEmbedding(model_name=name, cache_dir=MODELS_DIR)
 
@@ -173,22 +245,24 @@ def retrieve(client, question, chunks, chunk_vectors, embedding_model, top_k=4):
 # =====================================================================
 #  ÉTAPE 5 : GÉNÉRER
 # =====================================================================
-def generate_answer(client, model, question, context_chunks, history):
+def generate_answer(chat_client, model, question, context_chunks, history):
     """
     Construit le prompt = consignes + morceaux retrouvés + question,
     puis renvoie la réponse du LLM mot par mot (yield = envoyer un morceau à la fois).
+    `chat_client` peut être OpenRouter OU Ollama : le code est identique.
     """
     context = "\n\n---\n\n".join(context_chunks)
     system_prompt = (
         "You are a helpful assistant. Answer ONLY using the context below. "
-        "If the answer is not in the context, say you don't know.\n\n"
+        "If the answer is not in the context, say you don't know. "
+        "Reply in the same language as the question.\n\n"
         f"CONTEXT:\n{context}"
     )
     messages = [{"role": "system", "content": system_prompt}]
     messages += history                                    # anciens messages du chat
     messages.append({"role": "user", "content": question})
 
-    stream = client.chat.completions.create(model=model, messages=messages, stream=True)
+    stream = chat_client.chat.completions.create(model=model, messages=messages, stream=True)
     for part in stream:
         if part.choices and part.choices[0].delta.content:
             yield part.choices[0].delta.content
